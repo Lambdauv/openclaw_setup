@@ -51,6 +51,9 @@ def run_case(name, rss_kb, idle, state=None, extra_env=None):
         # never read the live gateway log from a test; heap cases pass their own fixture
         "HYGIENE_GW_ERR_LOG": os.path.join(d, "no-such-gateway.err.log"),
         "HYGIENE_HEAP_HARD_GB": "3.6", "HYGIENE_HEAP_WINDOW_MIN": "10",
+        # never read the live session stores or chain heartbeats either; saturation cases pass their own fixtures
+        "HYGIENE_AGENTS_DIR": os.path.join(d, "no-agents"),
+        "HYGIENE_CHAIN_GLOBS": os.path.join(d, "no-chains", "*.hb"),
     })
     if extra_env:
         env.update(extra_env)
@@ -230,6 +233,102 @@ check("guard: pid 101" in out and "[dry-run]" in out and "pid 102" not in out an
       "25: the dry run logs exactly the worker (out=%r)" % out[-400:])
 check("101" in st.get("guard_prev", {}), "25: the guard's CPU baseline is saved in the state")
 check("restart" not in c, "25: the guard never restarts anything")
+
+# --- SATURATION (2026-11-06): the main thread pegged at ~100 % for days slowed every agent ~100x; nothing restarted it ---
+# Measured: gateway up 9.5 d, main thread 99.9 % CPU, cloud model calls through it at a median 360 s and 1 tok/s
+# (150-200 tok/s after a restart). The RSS rules never fired: RSS swung 2-9 GB with the 03:00 dreaming run and the SOFT
+# path waited for an idle window that daytime never has. The verifier and rebuttal turns ended with empty reports
+# because 9 model calls fit in their 2-h cap.
+CLK = os.sysconf("SC_CLK_TCK")
+
+
+def agents_fixture(entries):
+    """[(session key, file age s)] -> an agents dir with one sessions.json per agent. Every entry's updatedAt is NOW:
+    the live agent:main:main is bumped every few minutes while its file sits untouched since June."""
+    root = tempfile.mkdtemp(prefix="agents-")
+    stores = {}
+    for key, age in entries:
+        agent = key.split(":")[1]
+        sd = os.path.join(root, agent, "sessions")
+        os.makedirs(sd, exist_ok=True)
+        sid = "s%d" % len(stores.get(agent, {}))
+        f = os.path.join(sd, sid + ".jsonl")
+        open(f, "w").write("{}\n")
+        os.utime(f, (NOW - age, NOW - age))
+        stores.setdefault(agent, {})[key] = {"sessionId": sid, "sessionFile": f, "updatedAt": int(NOW * 1000)}
+    for agent, d in stores.items():
+        json.dump(d, open(os.path.join(root, agent, "sessions", "sessions.json"), "w"))
+    return root
+
+
+AUTOMATED = [("agent:main:cron:aaaa", 30), ("agent:research:subagent:bbbb", 20), ("agent:main:explicit:tier5-x", 40),
+             ("agent:main:dreaming-narrative-light-cccc", 50), ("agent:main:main", 150 * 86400)]
+
+
+def sat_case(name, frac, up_h=72.0, convo=AUTOMATED, state=None, base_age_h=2.2, base_pid=4242, env=None):
+    """The main thread used `frac` of a core since a sample base_age_h ago (pid base_pid); the gateway (pid 4242) is up_h old."""
+    t0 = 10_000_000
+    cur = t0 + int(frac * CLK * base_age_h * 3600)
+    st = {"cpu_samples": [[NOW - base_age_h * 3600, base_pid, t0],
+                          [NOW - base_age_h * 1800, base_pid, (t0 + cur) // 2]]}
+    if state:
+        st.update(state)
+    e = {"HYGIENE_TEST_MAIN_TICKS": "4242:%d" % cur, "HYGIENE_TEST_GW_START_TS": str(NOW - up_h * 3600),
+         "HYGIENE_AGENTS_DIR": agents_fixture(convo),
+         "MOCK_TASKS_JSON": '{"tasks":[{"status":"running","runtime":"cron"}]}'}
+    if env:
+        e.update(env)
+    return run_case(name, 2.0 * GB, idle=False, state=st, extra_env=e)
+
+
+RESTART = "systemctl --user restart openclaw-gateway.service"
+c, st, out = sat_case("sat-restart", 0.97)
+check(RESTART in c, "26: a main thread at 97%% of a core for 2 h on a 3-day-old gateway restarts it, cron and sub-agent "
+                    "turns notwithstanding (calls=%r out=%r)" % (c, out[-400:]))
+check("SATURATED" in out, "26: logs SATURATED (out=%r)" % out[-300:])
+check("message send" in c and "signal" in c, "26: one ping says what was done")
+check(st.get("sat_restarts") == 1 and st.get("last_sat_ping_ts", 0) > NOW - 60, "26: state counts it (%r)" % st)
+check(st.get("cpu_samples") == [], "26: samples reset after the restart (%r)" % st.get("cpu_samples"))
+c, st, out = sat_case("sat-busy-not-pegged", 0.5)
+check(RESTART not in c and "SATURATED" not in out, "27: 50%% of a core is load, not saturation (calls=%r)" % c)
+check("main thread 50%" in out, "27: the status line reports the main thread's share (out=%r)" % out[-300:])
+c, st, out = sat_case("sat-young", 0.97, up_h=3)
+check(RESTART not in c, "28: a 3-h-old gateway is never restarted for saturation (a fresh process pegged by load "
+                        "would not be cured, and a loop must be impossible) (calls=%r)" % c)
+check("SATURATED" not in out and "97%" in out, "28: logs the share without acting (out=%r)" % out[-300:])
+c, st, out = sat_case("sat-conversation", 0.97, convo=AUTOMATED + [("agent:main:slack:channel:c0test", 120)])
+check(RESTART not in c, "29: a conversation written 2 min ago defers the restart (calls=%r)" % c)
+check("agent:main:slack:channel:c0test" in out, "29: the log names the conversation (out=%r)" % out[-300:])
+c, st, out = sat_case("sat-short-history", 0.97, base_age_h=0.5)
+check(RESTART not in c, "30: 30 min of history is not 2 h of saturation (calls=%r)" % c)
+c, st, out = sat_case("sat-other-pid", 0.97, base_pid=999)
+check(RESTART not in c, "31: samples from an earlier gateway pid do not count (calls=%r)" % c)
+check([s[1] for s in st.get("cpu_samples", [])] == [4242], "31: only the current pid's sample is kept (%r)"
+      % st.get("cpu_samples"))
+c, st, out = sat_case("sat-ping-limited", 0.97, state={"last_sat_ping_ts": NOW - 3600})
+check(RESTART in c and "message send" not in c, "32: restart again but one ping per day (calls=%r)" % c)
+hb_dir = tempfile.mkdtemp(prefix="chains-")
+open(os.path.join(hb_dir, "p2x_leg1.hb"), "w").write("x")
+c, st, out = sat_case("sat-chain-fresh", 0.97, env={"HYGIENE_CHAIN_GLOBS": os.path.join(hb_dir, "*.hb")})
+check(RESTART not in c and st.get("sat_deferrals") == 1, "33: a fresh chain heartbeat defers, counted (calls=%r st=%r)"
+      % (c, st.get("sat_deferrals")))
+c, st, out = sat_case("sat-chain-budget-spent", 0.97, state={"sat_deferrals": 6},
+                      env={"HYGIENE_CHAIN_GLOBS": os.path.join(hb_dir, "*.hb")})
+check(RESTART in c and st.get("sat_deferrals") == 0, "33: the deferral budget is bounded (calls=%r)" % c)
+# the real /proc parse path and the real session-store path, no hooks
+t = H.main_thread_ticks(os.getpid())
+check(isinstance(t, int) and t >= 0, "34: reads this process's own main-thread ticks from /proc (%r)" % t)
+check(H.main_thread_ticks(2 ** 22 + 7) is None, "34: a missing pid reads None")
+H.AGENTS_DIR = agents_fixture(AUTOMATED + [("agent:main:signal:default:direct:roger", 60),
+                                           ("agent:main:slack:channel:c0old", 7200)])
+live = H.live_conversations()
+check(live == ["agent:main:signal:default:direct:roger"], "35: only the fresh channel conversation is live (%r)" % live)
+c, st, out = sat_case("sat-record", 0.2, state={"cpu_samples": [[NOW - 5 * 3600, 4242, 9_999_000],
+                                                                  [NOW - 2.2 * 3600, 4242, 10_000_000]]})
+check(RESTART not in c, "36: 20%% of a core does not restart (calls=%r)" % c)
+check(st["cpu_samples"][-1][1:] == [4242, 10_000_000 + int(0.2 * CLK * 2.2 * 3600)]
+      and abs(st["cpu_samples"][-1][0] - NOW) < 60, "36: this pass's sample is appended (%r)" % st["cpu_samples"][-1:])
+check(all(NOW - s[0] <= 3 * 3600 + 60 for s in st["cpu_samples"]), "36: samples older than window + 1 h are pruned")
 
 print("PASS" if not fails else "FAILED (%d)" % len(fails))
 sys.exit(1 if fails else 0)

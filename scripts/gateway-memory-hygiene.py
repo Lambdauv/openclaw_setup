@@ -25,6 +25,16 @@ other than the gateway's MainPID and signal-cli that has held >= GUARD_CORES of 
 nice 15 and pinned to CPUs GUARD_CPUS (the house rule for heavy compute). Nothing is killed. Their summed RSS is logged
 as a WARNING above GUARD_RSS_WARN_GB. HYGIENE_GUARD_DRY=1 logs the actions without taking them.
 
+SATURATION (2026-11-06): the gateway's main thread does more work per token the longer it runs (10-24: ~10 ms/token fresh,
+the calls 30x slower after 5 days). On 11-06 it had been up 9.5 days with the main thread at 99.9 %, and every agent's
+model calls through it took a median 360 s at 1 tok/s, against 150-200 tok/s after a restart. The verifier and rebuttal
+turns ended with empty reports because 9 calls fit in their 2-h cap. Neither rule above saw it: RSS swings 2-9 GB with the
+03:00 dreaming run, and the SOFT path waits for an idle window that daytime never has. Every pass samples the main thread's
+CPU ticks; when it used >= SAT_CPU of a core over the last SAT_WINDOW_H on a gateway up >= SAT_MIN_UPTIME_H, restart it.
+Cron and sub-agent turns do not block that restart: they are the turns being slowed, and job-resume retries them. Two things
+defer it: a person's conversation (a channel session file written in the last CONVO_WINDOW_MIN minutes) and a fresh chain
+heartbeat (bounded, like HARD). One ping per day says what was done.
+
 State: ~/.openclaw/router-state/gateway-hygiene.state.json   Log: /tmp/openclaw-gateway-hygiene.log
 Env knobs: HYGIENE_SOFT_GB, HYGIENE_HARD_GB, HYGIENE_MIN_GAP_HOURS, HYGIENE_IDLE_WINDOW_MIN,
            HYGIENE_SIGNAL_TARGET, HYGIENE_UNIT. Test hooks: HYGIENE_TEST_RSS_KB, HYGIENE_TEST_IDLE,
@@ -62,6 +72,14 @@ GW_ERR_LOG = os.getenv("HYGIENE_GW_ERR_LOG", os.path.join(HOME, ".openclaw/logs/
 HEAP_HARD_B = float(os.getenv("HYGIENE_HEAP_HARD_GB", "3.6")) * 1e9
 HEAP_WINDOW_S = float(os.getenv("HYGIENE_HEAP_WINDOW_MIN", "10")) * 60
 SESSIONS_GLOB = os.getenv("HYGIENE_SESSIONS_GLOB", os.path.join(HOME, ".openclaw/agents/*/sessions/*.jsonl"))
+SAT_CPU = float(os.getenv("HYGIENE_SAT_CPU", "0.9"))                      # share of ONE core used by the main thread
+SAT_WINDOW_S = float(os.getenv("HYGIENE_SAT_WINDOW_H", "2")) * 3600
+SAT_MIN_UPTIME_S = float(os.getenv("HYGIENE_SAT_MIN_UPTIME_H", "6")) * 3600
+SAT_PING_GAP_S = float(os.getenv("HYGIENE_SAT_PING_GAP_H", "24")) * 3600
+CONVO_WINDOW_MIN = float(os.getenv("HYGIENE_CONVO_WINDOW_MIN", "10"))
+AGENTS_DIR = os.getenv("HYGIENE_AGENTS_DIR", os.path.join(HOME, ".openclaw/agents"))
+AUTOMATED_KINDS = ("cron", "subagent", "explicit")                       # plus every dreaming-* kind
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 
 def log(msg):
@@ -261,6 +279,83 @@ def ping(msg):
         log("ping failed: %s" % e)
 
 
+def gateway_main_pid():
+    try:
+        pid = subprocess.run(["systemctl", "--user", "show", UNIT, "-p", "MainPID", "--value"],
+                             capture_output=True, text=True, timeout=15).stdout.strip()
+        return int(pid) if pid.isdigit() and pid != "0" else None
+    except Exception:
+        return None
+
+
+def main_thread_ticks(pid):
+    """utime + stime of the process's MAIN thread (tid == pid) in clock ticks, or None. The worker threads are left out:
+    the event loop is the one that saturates."""
+    try:
+        s = open("/proc/%d/task/%d/stat" % (pid, pid)).read()
+        f = s[s.rindex(")") + 2:].split()          # f[0] is field 3 (state); utime and stime are fields 14 and 15
+        return int(f[11]) + int(f[12])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def main_thread_sample():
+    """(pid, ticks) of the gateway's main thread now, or None. Test hook: HYGIENE_TEST_MAIN_TICKS='pid:ticks'."""
+    t = os.getenv("HYGIENE_TEST_MAIN_TICKS")
+    if t is not None:
+        try:
+            pid, ticks = t.split(":")
+            return int(pid), int(ticks)
+        except ValueError:
+            return None
+    pid = gateway_main_pid()
+    ticks = main_thread_ticks(pid) if pid else None
+    return (pid, ticks) if ticks is not None else None
+
+
+def record_cpu_sample(st, now):
+    """Append this pass's sample, keeping the current pid's samples from the last window + 1 h. Returns (share of one core
+    over the last SAT_WINDOW_S, hours covered), or (None, 0) without a sample at least a full window old."""
+    cur = main_thread_sample()
+    if cur is None:
+        return None, 0
+    pid, ticks = cur
+    keep = [s for s in st.get("cpu_samples", [])
+            if s[1] == pid and now - s[0] <= SAT_WINDOW_S + 3600 and s[2] <= ticks]
+    base = [s for s in keep if now - s[0] >= SAT_WINDOW_S]
+    st["cpu_samples"] = keep + [[now, pid, ticks]]
+    if not base:
+        return None, 0
+    b = max(base, key=lambda s: s[0])
+    return (ticks - b[2]) / CLK_TCK / (now - b[0]), (now - b[0]) / 3600
+
+
+def live_conversations():
+    """Keys of conversations with people (every session kind except cron, sub-agent, explicit and dreaming-*) whose
+    session FILE was written in the last CONVO_WINDOW_MIN minutes. updatedAt is no signal: agent:main:main's is bumped
+    every few minutes while its file sits untouched since June. An unreadable store counts as live (any doubt -> wait)."""
+    cutoff = time.time() - CONVO_WINDOW_MIN * 60
+    live = []
+    for store in sorted(glob.glob(os.path.join(AGENTS_DIR, "*", "sessions", "sessions.json"))):
+        try:
+            d = json.load(open(store))
+        except (OSError, ValueError):
+            live.append("unreadable " + store)
+            continue
+        for key, v in d.items():
+            parts = key.split(":")
+            kind = parts[2] if len(parts) > 2 else ""
+            if kind in AUTOMATED_KINDS or kind.startswith("dreaming") or not isinstance(v, dict):
+                continue
+            f = v.get("sessionFile") or os.path.join(os.path.dirname(store), "%s.jsonl" % v.get("sessionId"))
+            try:
+                if os.path.getmtime(f) > cutoff:
+                    live.append(key)
+            except OSError:
+                continue
+    return live
+
+
 def rss_floor_trend(samples, now):
     """samples: [[ts, rss_kb], ...]. Returns (rise_mb, floors_gb) when every bin is populated, else (None, floors)."""
     w = TREND_WINDOW_H * 3600
@@ -403,6 +498,7 @@ def main():
     start = gateway_start_ts()
     since = max(start or 0, float(st.get("last_restart_ts", 0) or 0))
     record_and_check_trend(st, now, rss, start)
+    cpu, cpu_h = record_cpu_sample(st, now)
     save_state(st)
     # Unknown start -> no heap trigger: pre-restart samples inside the window would re-fire right after a restart.
     hs = heap_samples(since) if start is not None else []
@@ -443,6 +539,39 @@ def main():
             st["last_ping_ts"] = now
         save_state(st)
         return 0
+    share = "main thread %d%% of a core over %.1f h" % (round(cpu * 100), cpu_h) if cpu is not None else None
+    if cpu is not None and cpu >= SAT_CPU:
+        up_s = now - start if start is not None else None
+        if up_s is None or up_s < SAT_MIN_UPTIME_S:
+            log("status: %s, but the gateway is %s — no saturation restart (load on a fresh process is not cured by one)"
+                % (share, "of unknown age" if up_s is None else "up %.1f h" % (up_s / 3600)))
+        else:
+            sat = "SATURATED: gateway %s (up %.1f d)" % (share, up_s / 86400)
+            live = live_conversations()
+            if live:
+                log("status: %s — deferring: a conversation is live (%s)" % (sat, ", ".join(live[:3])))
+                save_state(st)
+                return 0
+            fresh = fresh_chain_heartbeats()
+            deferrals = int(st.get("sat_deferrals", 0))
+            if fresh and deferrals < MAX_HARD_DEFERRALS:
+                st["sat_deferrals"] = deferrals + 1
+                log("status: %s — deferring: %d chain heartbeat(s) fresh (%s), %d/%d"
+                    % (sat, len(fresh), ", ".join(fresh[:3]), deferrals + 1, MAX_HARD_DEFERRALS))
+                save_state(st)
+                return 0
+            st["sat_deferrals"] = 0
+            ok = restart_gateway(sat)
+            st["last_restart_ts"] = now
+            st["restarts"] = st.get("restarts", 0) + 1
+            st["sat_restarts"] = st.get("sat_restarts", 0) + 1
+            st["cpu_samples"] = []
+            if ok and now - st.get("last_sat_ping_ts", 0) >= SAT_PING_GAP_S:
+                ping("gateway-memory-hygiene: %s. Restarted it; agent turns in flight were cut and job-resume retries "
+                     "them (see /tmp/openclaw-gateway-hygiene.log)" % sat)
+                st["last_sat_ping_ts"] = now
+            save_state(st)
+            return 0
     if rss >= SOFT_KB:
         gap = now - st.get("last_restart_ts", 0)
         if gap < MIN_GAP_S:
@@ -462,7 +591,8 @@ def main():
         st["restarts"] = st.get("restarts", 0) + 1
         save_state(st)
         return 0
-    log("status: rss=%.2fGB ok (soft %.1fGB / hard %.1fGB)" % (gb, SOFT_KB / 1048576, HARD_KB / 1048576))
+    log("status: rss=%.2fGB ok (soft %.1fGB / hard %.1fGB)%s"
+        % (gb, SOFT_KB / 1048576, HARD_KB / 1048576, "; " + share if share else ""))
     return 0
 
 
