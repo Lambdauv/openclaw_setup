@@ -461,21 +461,30 @@ def _cgroup_procs():
         return None, None
 
 
+def guard_apply(pid, cur_nice, setprio=os.setpriority, setaff=os.sched_setaffinity, tids=None):
+    """Renice to GUARD_NICE only when the process is less nice than that, then pin every thread to GUARD_CPUS.
+
+    2026-11-08: the guard set nice 15 unconditionally. A worker already at nice 19 made setpriority raise EACCES
+    (lowering a niceness needs CAP_SYS_NICE), and the pin after it never ran: the worker stayed on CPU 9."""
+    try:
+        if cur_nice < GUARD_NICE:
+            setprio(os.PRIO_PROCESS, pid, GUARD_NICE)
+        for tid in (tids if tids is not None else [int(t) for t in os.listdir("/proc/%d/task" % pid)]):
+            setaff(int(tid), GUARD_CPUS)
+        return "applied"
+    except OSError as e:
+        return "FAILED (%s)" % e
+
+
 def guard_compute_in_gateway_cgroup(st, now):
     procs, main_pid = _cgroup_procs()
     if not procs or not main_pid:
         return                                                     # unknown MainPID: never guess which process is the gateway
     actions, st["guard_prev"], other_rss = guard_decide(procs, st.get("guard_prev", {}), now, main_pid)
     dry = os.getenv("HYGIENE_GUARD_DRY") == "1"
+    nice_of = {p["pid"]: p.get("nice", 0) for p in procs}
     for pid, cmd, cores, age in actions:
-        done = "dry-run" if dry else "applied"
-        if not dry:
-            try:
-                os.setpriority(os.PRIO_PROCESS, pid, GUARD_NICE)
-                for tid in os.listdir("/proc/%d/task" % pid):
-                    os.sched_setaffinity(int(tid), GUARD_CPUS)
-            except OSError as e:
-                done = "FAILED (%s)" % e
+        done = "dry-run" if dry else guard_apply(pid, nice_of.get(pid, 0))
         log("guard: pid %d '%s' in the gateway cgroup at %.2f cores for %.0f min -> nice %d, cpus %d-%d [%s]"
             % (pid, cmd[:80], cores, age / 60, GUARD_NICE, min(GUARD_CPUS), max(GUARD_CPUS), done))
     if other_rss >= GUARD_RSS_WARN_KB and now - st.get("guard_rss_warn_ts", 0) >= 3600:

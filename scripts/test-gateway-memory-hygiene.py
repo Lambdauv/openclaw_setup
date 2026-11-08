@@ -330,5 +330,24 @@ check(st["cpu_samples"][-1][1:] == [4242, 10_000_000 + int(0.2 * CLK * 2.2 * 360
       and abs(st["cpu_samples"][-1][0] - NOW) < 60, "36: this pass's sample is appended (%r)" % st["cpu_samples"][-1:])
 check(all(NOW - s[0] <= 3 * 3600 + 60 for s in st["cpu_samples"]), "36: samples older than window + 1 h are pruned")
 
+# --- GUARD APPLY (2026-11-08): a worker already at nice 19 was left on CPU 9 ---------------------------------------------
+# The guard set nice 15 unconditionally; lowering a niceness needs CAP_SYS_NICE, so setpriority raised EACCES and the
+# affinity step after it never ran: "pid 3494694 ... -> nice 15, cpus 0-7 [FAILED ([Errno 13] Permission denied)]".
+calls = []
+def _prio(which, pid, n):
+    calls.append(("prio", pid, n))
+    if n < 19: raise PermissionError(13, "Permission denied")   # current niceness is 19 in this fake
+def _aff(tid, cpus): calls.append(("aff", tid, tuple(sorted(cpus))))
+r = H.guard_apply(4242, 19, setprio=_prio, setaff=_aff, tids=[4242, 4243])
+check(r == "applied" and ("aff", 4243, tuple(range(8))) in calls and not any(c[0] == "prio" for c in calls),
+      "37: a worker already nicer than 15 keeps its niceness and is still pinned to cpus 0-7 (r=%r calls=%r)" % (r, calls))
+calls.clear()
+r = H.guard_apply(4242, 0, setprio=lambda w, p, n: calls.append(("prio", p, n)), setaff=_aff, tids=[4242])
+check(r == "applied" and ("prio", 4242, H.GUARD_NICE) in calls and ("aff", 4242, tuple(range(8))) in calls,
+      "37: a nice-0 worker is reniced to 15 and pinned (calls=%r)" % calls)
+def _aff_bad(tid, cpus): raise OSError(1, "Operation not permitted")
+r = H.guard_apply(4242, 19, setprio=_prio, setaff=_aff_bad, tids=[4242])
+check(r.startswith("FAILED"), "37: a failed pin is reported as FAILED, not applied (r=%r)" % r)
+
 print("PASS" if not fails else "FAILED (%d)" % len(fails))
 sys.exit(1 if fails else 0)
