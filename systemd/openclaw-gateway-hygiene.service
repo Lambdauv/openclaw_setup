@@ -12,5 +12,7 @@ EnvironmentFile=-%h/.config/openclaw/operator.env
 Environment=HYGIENE_SOFT_GB=6.0
 Environment=HYGIENE_HARD_GB=10.0
 Environment=HYGIENE_HEAP_HARD_GB=7.2
+# 2026-11-07: restart a saturated gateway earlier (code default 0.9). At 30 h up the main thread read 61-66 % of a core over 2 h with long calls at 75 tok/s, half the fresh 143; 90 % would wait for a 4-5x slowdown.
+Environment=HYGIENE_SAT_CPU=0.8
 ExecStart=/usr/bin/python3 %h/.openclaw/scripts/gateway-memory-hygiene.py
 TimeoutStartSec=180
