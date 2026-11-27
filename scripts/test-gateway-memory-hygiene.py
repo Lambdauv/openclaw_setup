@@ -183,19 +183,25 @@ check("restart" not in c, "18: unknown gateway start -> no heap restart (calls=%
 def _samples(hours, fn):
     return [[NOW - h * 3600, fn(h)] for h in [x / 6 for x in range(int(hours * 6), 0, -1)]]   # one sample per 10 min
 flat_spiky = _samples(26, lambda h: 1.2 * GB + (1.8 * GB if int(h * 6) % 6 == 0 else 0))     # 1.2 GB floor, hourly 3 GB spikes
-rising = _samples(26, lambda h: 1.0 * GB + (26 - h) * 0.05 * GB)                              # +50 MB/h -> +1.2 GB/24 h
+rising = _samples(26, lambda h: 1.0 * GB + (26 - h) * 0.10 * GB)                              # +100 MB/h (the 10-01 leak rate) -> +2.4 GB/24 h
 c, st, out = run_case("trend-flat-spiky", 1.2 * GB, idle=False, state={"rss_samples": flat_spiky},
                       extra_env={"HYGIENE_TEST_GW_START_TS": str(NOW - 30 * 3600)})
 check("TREND" not in out and "message send" not in c, "19: hourly spikes on a flat floor are not a trend (out=%r)" % out[-300:])
 check(len(st.get("rss_samples", [])) >= 150, "19: samples are kept in the state (%d)" % len(st.get("rss_samples", [])))
 c, st, out = run_case("trend-rising", 2.3 * GB, idle=False, state={"rss_samples": rising},
                       extra_env={"HYGIENE_TEST_GW_START_TS": str(NOW - 30 * 3600)})
-check("TREND" in out and "message send" in c and "signal" in c, "20: a +50 MB/h floor over 24 h alarms (out=%r calls=%r)" % (out[-300:], c))
+check("TREND" in out and "message send" in c and "signal" in c, "20: a +100 MB/h floor over 24 h alarms (out=%r calls=%r)" % (out[-300:], c))
 check(st.get("last_trend_ping_ts", 0) > NOW - 60, "20: trend ping stamped")
 c, st, out = run_case("trend-rising-ratelimited", 2.3 * GB, idle=False,
                       state={"rss_samples": rising, "last_trend_ping_ts": NOW - 3600},
                       extra_env={"HYGIENE_TEST_GW_START_TS": str(NOW - 30 * 3600)})
 check("TREND" in out and "message send" not in c, "21: trend logged but ping rate-limited to one per day (calls=%r)" % c)
+# 2026-11-26: the post-restart warm-up is not a leak. Measured episode (restart 11-25 16:01): 6-h floors 0.66/0.92/1.19/1.31 GB,
+# rise 668 MB; every alarm day 10-10..11-26 with a max rise <= 852 MB was such a warm-up, every real incident rose >= 1109 MB.
+warm = _samples(26, lambda h: (0.66 if h > 18 else 0.92 if h > 12 else 1.19 if h > 6 else 1.31) * GB)
+c, st, out = run_case("trend-warmup", 1.4 * GB, idle=False, state={"rss_samples": warm},
+                      extra_env={"HYGIENE_TEST_GW_START_TS": str(NOW - 30 * 3600)})
+check("TREND" not in out and "message send" not in c, "22b: a measured post-restart warm-up (+668 MB in one day) does not alarm (out=%r)" % out[-300:])
 c, st, out = run_case("trend-restart-in-window", 2.3 * GB, idle=False, state={"rss_samples": rising},
                       extra_env={"HYGIENE_TEST_GW_START_TS": str(NOW - 6 * 3600)})
 check("TREND" not in out and "message send" not in c, "22: samples before the gateway's start are dropped, no trend (out=%r)" % out[-200:])

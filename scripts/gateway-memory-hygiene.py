@@ -60,7 +60,11 @@ SIGNAL_TARGET = os.getenv("HYGIENE_SIGNAL_TARGET", "")   # set in ~/.config/open
 # of each of TREND_BINS equal bins over TREND_WINDOW_H must rise by >= TREND_RISE_MB without a drop to alarm (one ping/day).
 TREND_WINDOW_H = float(os.getenv("HYGIENE_TREND_WINDOW_H", "24"))
 TREND_BINS = int(os.getenv("HYGIENE_TREND_BINS", "4"))
-TREND_RISE_MB = float(os.getenv("HYGIENE_TREND_RISE_MB", "500"))
+# 1000 MB since 2026-11-26 (was 500): at 500 every restart alarmed ~1 day later, because the floor steps from ~0.6 to ~1.2 GB
+# as the gateway warms up, and the ping goes to Roger. Measured on the log: every alarm day 10-10..11-26 whose largest rise
+# was <= 852 MB was such a warm-up; every real incident rose >= 1109 MB (10-23..10-26; 11-03..11-06 at 3.7-5.1 GB). The
+# 10-01 exec-abort leak (~100 MB/h) rises ~1.8 GB across the bins.
+TREND_RISE_MB = float(os.getenv("HYGIENE_TREND_RISE_MB", "1000"))
 TREND_MIN_PER_BIN = int(os.getenv("HYGIENE_TREND_MIN_PER_BIN", "6"))
 TREND_PING_GAP_S = float(os.getenv("HYGIENE_TREND_PING_GAP_H", "24")) * 3600
 STATE = os.getenv("HYGIENE_STATE", os.path.join(HOME, ".openclaw/router-state/gateway-hygiene.state.json"))
