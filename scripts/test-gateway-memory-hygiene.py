@@ -355,5 +355,18 @@ def _aff_bad(tid, cpus): raise OSError(1, "Operation not permitted")
 r = H.guard_apply(4242, 19, setprio=_prio, setaff=_aff_bad, tids=[4242])
 check(r.startswith("FAILED"), "37: a failed pin is reported as FAILED, not applied (r=%r)" % r)
 
+# --- SUBTREE (2026-11-26): with Delegate=yes the unit's processes live in main/ and exec/, not in the unit's own cgroup.procs ---
+_t = tempfile.mkdtemp(prefix="hyg-cg-")
+os.makedirs(os.path.join(_t, "main")); os.makedirs(os.path.join(_t, "exec", "deep"))
+open(os.path.join(_t, "cgroup.procs"), "w").write("")
+open(os.path.join(_t, "main", "cgroup.procs"), "w").write("111\n")
+open(os.path.join(_t, "exec", "cgroup.procs"), "w").write("222\n333\n")
+open(os.path.join(_t, "exec", "deep", "cgroup.procs"), "w").write("444\n")
+_got = H._unit_pids(_t) if hasattr(H, "_unit_pids") else None
+check(_got == [111, 222, 333, 444], "26: the guard reads every process in the unit's subtree (main/, exec/, nested), not only the root (got %r)" % (_got,))
+_flat = tempfile.mkdtemp(prefix="hyg-cg-")
+open(os.path.join(_flat, "cgroup.procs"), "w").write("555\n")
+check((H._unit_pids(_flat) if hasattr(H, "_unit_pids") else None) == [555], "26: an undelegated unit still reads its own cgroup.procs")
+
 print("PASS" if not fails else "FAILED (%d)" % len(fails))
 sys.exit(1 if fails else 0)

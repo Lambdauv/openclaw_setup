@@ -428,6 +428,22 @@ def guard_decide(procs, prev, now, main_pid):
     return actions, new_prev, other_rss
 
 
+def _unit_pids(cgdir):
+    """Every pid in the unit's cgroup subtree, sorted. Since 2026-11-26 the gateway runs with Delegate=yes and
+    DelegateSubgroup=main: its main process lives in main/ and gateway-cgroup-mover.py moves every child into exec/, so
+    the unit's own cgroup.procs is empty and a root-only read would see nothing."""
+    pids = set()
+    for root, _dirs, files in os.walk(cgdir):
+        if "cgroup.procs" in files:
+            try:
+                for ln in open(os.path.join(root, "cgroup.procs")):
+                    if ln.strip().isdigit():
+                        pids.add(int(ln))
+            except OSError:
+                continue
+    return sorted(pids)
+
+
 def _cgroup_procs():
     """The unit's processes as guard_decide wants them, plus the MainPID. Test hook HYGIENE_TEST_CGROUP_PROCS_JSON."""
     if os.getenv("HYGIENE_TEST_CGROUP_PROCS_JSON"):
@@ -443,8 +459,7 @@ def _cgroup_procs():
         tick = os.sysconf("SC_CLK_TCK")
         uptime = float(open("/proc/uptime").read().split()[0])
         procs = []
-        for ln in open("/sys/fs/cgroup%s/cgroup.procs" % cg):
-            pid = int(ln)
+        for pid in _unit_pids("/sys/fs/cgroup%s" % cg):
             try:
                 st = open("/proc/%d/stat" % pid).read()
                 f = st[st.rindex(")") + 2:].split()
